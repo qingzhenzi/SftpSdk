@@ -17,18 +17,14 @@ impl client::Handler for ClientHandler {
     async fn check_server_key(&mut self, server_public_key: &ssh_key::PublicKey) -> std::result::Result<bool, Self::Error> {
         let fp = ssh_key::Fingerprint::new(self.expected_alg, server_public_key.key_data());
         let fp_str = fp.to_string();
-        println!("check_server_key: computed={} expected={:?}", fp_str, self.expected_fp);
         if let Some(exp0) = &self.expected_fp {
             let exp = exp0.trim();
             if exp.is_empty() {
-                println!("check_server_key: empty expected fingerprint, accepting");
                 return Ok(true);
             }
             let ok = if exp.contains(":") { fp_str == exp } else { fp_str.split(':').nth(1) == Some(exp) };
-            println!("check_server_key: match={}", ok);
             return Ok(ok);
         }
-        println!("check_server_key: no expected fingerprint, accepting");
         Ok(true)
     }
 }

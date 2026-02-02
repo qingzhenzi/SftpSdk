@@ -2,6 +2,7 @@ use crate::{config::SftpConfig, error::Result, progress::ProgressListener, sessi
 use chrono::TimeZone;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, AsyncSeekExt};
 use sha2::{Digest, Sha256};
+use russh_sftp::protocol::{FileAttributes as RsFileAttributes, OpenFlags};
 
 #[derive(Clone)]
 pub struct SftpClient {
@@ -85,25 +86,26 @@ impl SftpClient {
 
     pub async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
         let path = path.to_string();
-        let handle = {
+        let sftp = {
             let sess = self.session.lock();
-            sess.handle.clone()
+            sess.sftp.clone()
         };
-        let cmd = format!("chmod {mode:o} {}", path);
-        let chan = handle.channel_open_session().await.map_err(|e| crate::error::SftpError::Other(e.to_string()))?;
-        chan.exec(true, cmd.as_str()).await.map_err(|e| crate::error::SftpError::Other(e.to_string()))?;
+        let mut attrs = RsFileAttributes::empty();
+        attrs.permissions = Some(mode);
+        sftp.set_metadata(&path, attrs).await.map_err(|e| crate::error::SftpError::Other(format!("{e:?}")))?;
         Ok(())
     }
 
     pub async fn chown(&self, path: &str, uid: u32, gid: u32) -> Result<()> {
         let path = path.to_string();
-        let handle = {
+        let sftp = {
             let sess = self.session.lock();
-            sess.handle.clone()
+            sess.sftp.clone()
         };
-        let cmd = format!("chown {uid}:{gid} {}", path);
-        let chan = handle.channel_open_session().await.map_err(|e| crate::error::SftpError::Other(e.to_string()))?;
-        chan.exec(true, cmd.as_str()).await.map_err(|e| crate::error::SftpError::Other(e.to_string()))?;
+        let mut attrs = RsFileAttributes::empty();
+        attrs.uid = Some(uid);
+        attrs.gid = Some(gid);
+        sftp.set_metadata(&path, attrs).await.map_err(|e| crate::error::SftpError::Other(format!("{e:?}")))?;
         Ok(())
     }
 
@@ -115,11 +117,26 @@ impl SftpClient {
             let sess = self.session.lock();
             sess.sftp.clone()
         };
-        let mut rf = sftp.create(&remote).await.map_err(|e| crate::error::SftpError::Other(format!("{e:?}")))?;
+        let local_size = lf.metadata().await.map_err(crate::error::SftpError::Io)?.len();
         let mut offset = 0u64;
         if resume {
-            if let Ok(st) = sftp.metadata(&remote).await { if let Some(sz) = st.size { offset = sz; } }
-            if offset > 0 { lf.seek(std::io::SeekFrom::Start(offset)).await.map_err(crate::error::SftpError::Io)?; rf.seek(std::io::SeekFrom::Start(offset)).await.map_err(crate::error::SftpError::Io)?; }
+            if let Ok(st) = sftp.metadata(&remote).await {
+                if let Some(sz) = st.size { offset = sz; }
+            }
+        }
+        if offset > local_size {
+            return Err(crate::error::SftpError::Invalid("远端文件大于本地文件，无法续传".to_string()));
+        }
+        if offset > 0 {
+            lf.seek(std::io::SeekFrom::Start(offset)).await.map_err(crate::error::SftpError::Io)?;
+        }
+        let mut rf = if resume && offset > 0 {
+            sftp.open_with_flags(&remote, OpenFlags::WRITE).await.map_err(|e| crate::error::SftpError::Other(format!("{e:?}")))?
+        } else {
+            sftp.open_with_flags(&remote, OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE).await.map_err(|e| crate::error::SftpError::Other(format!("{e:?}")))?
+        };
+        if offset > 0 {
+            rf.seek(std::io::SeekFrom::Start(offset)).await.map_err(crate::error::SftpError::Io)?;
         }
         let mut buf = vec![0u8; 1024 * 64];
         let mut transferred = offset;
@@ -177,25 +194,21 @@ impl SftpClient {
     pub async fn rename(&self, old: &str, new: &str) -> Result<()> {
         let old = old.to_string();
         let new = new.to_string();
-        let handle = {
+        let sftp = {
             let sess = self.session.lock();
-            sess.handle.clone()
+            sess.sftp.clone()
         };
-        let cmd = format!("mv {} {}", old, new);
-        let chan = handle.channel_open_session().await.map_err(|e| crate::error::SftpError::Other(e.to_string()))?;
-        chan.exec(true, cmd.as_str()).await.map_err(|e| crate::error::SftpError::Other(e.to_string()))?;
+        sftp.rename(&old, &new).await.map_err(|e| crate::error::SftpError::Other(format!("{e:?}")))?;
         Ok(())
     }
 
     pub async fn remove_file(&self, path: &str) -> Result<()> {
         let path = path.to_string();
-        let handle = {
+        let sftp = {
             let sess = self.session.lock();
-            sess.handle.clone()
+            sess.sftp.clone()
         };
-        let cmd = format!("rm -f {}", path);
-        let chan = handle.channel_open_session().await.map_err(|e| crate::error::SftpError::Other(e.to_string()))?;
-        chan.exec(true, cmd.as_str()).await.map_err(|e| crate::error::SftpError::Other(e.to_string()))?;
+        sftp.remove_file(&path).await.map_err(|e| crate::error::SftpError::Other(format!("{e:?}")))?;
         Ok(())
     }
 
